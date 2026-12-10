@@ -38,12 +38,16 @@ class WorldModelEnv:
     task_specs: list[TaskSpec],
     history_length: int,
     termination_softness: float,
+    detach_pushed_dmo: bool = False,
   ) -> None:
     assert task_specs[0].name == "motion", "task_specs[0] must be the motion task"
     self.dynamics = dynamics
     self.representation = representation
     self.task_specs = task_specs
     self.history_length = history_length
+    raw_hist = getattr(dynamics, "action_history", 1)
+    self.action_history = raw_hist if isinstance(raw_hist, int) else 1
+    self._detach_pushed_dmo = detach_pushed_dmo
 
     # Analytic per-step reward ceiling: positive tracking-reward weights, dt-scaled.
     self.max_step_reward = env.unwrapped.step_dt * sum(
@@ -73,6 +77,13 @@ class WorldModelEnv:
     # Raw policy outputs (pre-scale/offset). Dynamics handles the transform;
     # the reward path consumes these directly.
     self.last_actions = batch["prev_action"].detach()
+    if self.action_history > 1:
+      if "action_history" in batch.keys():
+        self._past_actions = batch["action_history"].detach()
+      else:
+        self._past_actions = (
+          self.last_actions.unsqueeze(1).expand(-1, self.action_history - 1, -1).clone()
+        )
     self.sim_ctx = batch["sim_ctx"]
     self.motion_times = batch["motion_time"]
     self._update_goal()
@@ -92,26 +103,78 @@ class WorldModelEnv:
     policy's value; where the next state is real, it replaces the model's value.
     Both keep the gradient of what they replace, so the slope is the model's and
     the number is the simulator's. After the window's episode ends the rollout
-    continues in imagination."""
+    continues in imagination.
+
+    Push alignment (when ``real`` carries a ``pushed`` bool mask):
+    ``mjlab`` computes rewards and terminations BEFORE ``event_manager.apply(mode="interval")``,
+    while ``ReplayBuffer`` stores the post-push next state. For rows where
+    ``next_is_real & pushed`` is True:
+      1. Step ``t`` reward and termination are evaluated on the model-predicted
+         pre-push state ``(pred_rep, pred_aux)`` instead of the velocity-jumped
+         post-push ``real["state"]``.
+      2. The carried next state ``(self.rep_state, self.aux_state)`` for step
+         ``t + 1`` still takes the real post-push value ``real["state"]``.
+      3. When ``detach_pushed_dmo=True``, the carried next state (and rolling
+         dynamics action history if ``action_history > 1``) is detached on
+         pushed real rows so gradients from steps ``> t`` do not cross the push
+         boundary.
+    """
     if real is not None:
       actions = _swap_value(actions, real["action"], real["is_real"])
-    self.aux_state, self.rep_state = self.dynamics(
-      self.rep_state, actions, self.aux_state, self.sim_ctx
+    if self.action_history == 1:
+      dyn_action = actions
+    else:
+      dyn_action = torch.cat([actions.unsqueeze(1), self._past_actions], dim=1)
+      self._past_actions = dyn_action[:, :-1]
+    pred_aux, pred_rep = self.dynamics(
+      self.rep_state, dyn_action, self.aux_state, self.sim_ctx
     )
     if real is not None:
       sim_state, swap = real["state"], real["next_is_real"]
-      self.rep_state = _swap_value(
-        self.rep_state, self.representation.represent(sim_state), swap
+      sim_rep = self.representation.represent(sim_state)
+      sim_aux = self.representation.extract_aux_state(sim_state)
+      pushed = real["pushed"] if "pushed" in real.keys() else None
+      if pushed is not None:
+        reward_swap = swap & ~pushed
+        reward_rep = _swap_value(pred_rep, sim_rep, reward_swap)
+        reward_aux = _swap_value(pred_aux, sim_aux, reward_swap)
+      else:
+        reward_rep = _swap_value(pred_rep, sim_rep, swap)
+        reward_aux = _swap_value(pred_aux, sim_aux, swap)
+      carried_rep = _swap_value(pred_rep, sim_rep, swap)
+      carried_aux = _swap_value(pred_aux, sim_aux, swap)
+      if pushed is not None and self._detach_pushed_dmo:
+        detach_mask = swap & pushed
+        carried_rep = torch.where(
+          detach_mask.unsqueeze(-1), sim_rep.detach(), carried_rep
+        )
+        carried_aux = torch.where(
+          detach_mask.unsqueeze(-1), sim_aux.detach(), carried_aux
+        )
+        if self.action_history > 1:
+          self._past_actions = torch.where(
+            detach_mask[:, None, None], self._past_actions.detach(), self._past_actions
+          )
+      self.rep_state = carried_rep
+      self.aux_state = carried_aux
+      reward_joint = (
+        self.representation.joint_state(reward_rep) if pushed is not None else None
       )
-      self.aux_state = _swap_value(
-        self.aux_state, self.representation.extract_aux_state(sim_state), swap
-      )
+    else:
+      self.rep_state = pred_rep
+      self.aux_state = pred_aux
+      reward_rep = pred_rep
+      reward_aux = pred_aux
+      reward_joint = None
+
     self.joint_state = self.representation.joint_state(self.rep_state)
-    term_prob = self._compute_term_prob(self.aux_state, *self._ref_body_state[:2])
+    if reward_joint is None:
+      reward_joint = self.joint_state
+    term_prob = self._compute_term_prob(reward_aux, *self._ref_body_state[:2])
     rewards = self.representation.compute_wm_reward_from_reference(
-      self.rep_state,
-      self.aux_state,
-      self.joint_state,
+      reward_rep,
+      reward_aux,
+      reward_joint,
       actions,
       self.last_actions,
       *self._ref_body_state,
@@ -201,29 +264,76 @@ class WorldModelEnv:
 
 
 def sample_start(
-  buffer: ReplayBuffer, history_length: int, batch_size: int
+  buffer: ReplayBuffer,
+  history_length: int,
+  batch_size: int,
+  action_history: int = 1,
 ) -> TensorDict:
-  """Start states for :meth:`WorldModelEnv.reset`. With history_length > 1 each carries
-  ``sensor_window``, the H frames ending at it, and ``pad_mask``, their padded slots."""
-  if history_length == 1:
+  """Start states for :meth:`WorldModelEnv.reset`. With ``history_length > 1`` each
+  carries ``sensor_window`` (the H frames ending at it) and ``pad_mask``; with
+  ``action_history > 1`` each carries ``action_history`` (the K-1 newest-first
+  predecessor actions)."""
+  if history_length == 1 and action_history == 1:
     return buffer.sample(1, batch_size).squeeze(1)
-  window, padded = buffer.sample_causal(history_length, batch_size)
-  return window[:, -1].set("sensor_window", window["actor_obs"]).set("pad_mask", padded)
+  win_len = max(history_length, action_history)
+  window, padded = buffer.sample_causal(win_len, batch_size)
+  start = window[:, -1]
+  if history_length > 1:
+    start = start.set(
+      "sensor_window", window["actor_obs"][:, -history_length:].contiguous()
+    ).set("pad_mask", padded[:, -history_length:].contiguous())
+  if action_history > 1:
+    start = start.set(
+      "action_history",
+      window["prev_action"][:, -(action_history - 1) :].flip(1).contiguous(),
+    )
+  return start
 
 
 def sample_replay_window(
-  buffer: ReplayBuffer, horizon: int, batch_size: int, replay_states: bool = True
+  buffer: ReplayBuffer,
+  horizon: int,
+  batch_size: int,
+  replay_states: bool = True,
+  history_length: int = 1,
+  action_history: int = 1,
 ) -> TensorDict:
-  """Start states for the DMO arms (history_length 1): frame 0 of each env's newest
-  ``horizon + 1`` frames. With ``replay_states`` (DMO) it carries ``real``
-  (B, horizon): step ``k``'s logged action, the stored next state and clip time,
-  and two masks. ``is_real[k]``: state ``k`` is the simulator's.
-  ``next_is_real[k]``: state ``k + 1`` is too, i.e. no episode ended at frames
-  ``0..k``. The buffer stores the post-reset state after a done, so the terminal
-  state itself is never available and the step that ends an episode is predicted.
-  Without ``replay_states`` (model-fresh) the rollout from that start is imagined."""
-  window = buffer.sample_newest(horizon + 1, batch_size)
-  return replay_start(window) if replay_states else window[:, 0]
+  """Start states for the DMO arms: frame ``prefix`` of each env's newest
+  ``prefix + horizon + 1`` frames, where ``prefix = max(history_length, action_history) - 1``.
+  With ``replay_states`` (DMO) it carries ``real`` (B, horizon): step ``k``'s logged
+  action, the stored next state and clip time, optional ``pushed`` mask, and two
+  masks. ``is_real[k]``: state ``k`` is the simulator's. ``next_is_real[k]``: state
+  ``k + 1`` is too, i.e. no episode ended at frames ``0..k``. The buffer stores the
+  post-reset state after a done, so the terminal state itself is never available and
+  the step that ends an episode is predicted. Without ``replay_states`` (model-fresh)
+  the rollout from that start is imagined."""
+  prefix = max(history_length, action_history) - 1
+  window = buffer.sample_newest(prefix + horizon + 1, batch_size)
+  horizon_window = window[:, prefix:] if prefix > 0 else window
+  start = replay_start(horizon_window) if replay_states else horizon_window[:, 0]
+  if prefix > 0:
+    pre = window[:, : prefix + 1]
+    pre_len = prefix + 1
+    ended = (pre["terminated"] | pre["truncated"]).bool()
+    valid = ~ended
+    valid[:, -1] = True
+    reachable = torch.cummin(valid.flip(-1).int(), dim=-1).values.flip(-1).bool()
+    idx = torch.arange(pre_len, device=pre.device).expand(batch_size, pre_len)
+    first_idx = torch.where(reachable, idx, pre_len - 1).amin(dim=-1, keepdim=True)
+    clamped_idx = torch.where(reachable, idx, first_idx)
+    env_row = torch.arange(batch_size, device=pre.device)[:, None]
+    clamped_pre = pre[env_row, clamped_idx]
+    pad_mask = ~reachable
+    if history_length > 1:
+      start = start.set(
+        "sensor_window", clamped_pre["actor_obs"][:, -history_length:].contiguous()
+      ).set("pad_mask", pad_mask[:, -history_length:].contiguous())
+    if action_history > 1:
+      start = start.set(
+        "action_history",
+        clamped_pre["prev_action"][:, -(action_history - 1) :].flip(1).contiguous(),
+      )
+  return start
 
 
 def replay_start(window: TensorDict) -> TensorDict:
@@ -234,16 +344,16 @@ def replay_start(window: TensorDict) -> TensorDict:
   ended = (window["terminated"] | window["truncated"])[:, :-1]
   next_is_real = ended.long().cumsum(1) == 0
   is_real = torch.cat([torch.ones_like(next_is_real[:, :1]), next_is_real[:, :-1]], 1)
-  real = TensorDict(
-    {
-      "action": window["action"][:, :-1],
-      "state": window["state"][:, 1:],
-      "motion_time": window["motion_time"][:, 1:].contiguous(),
-      "is_real": is_real,
-      "next_is_real": next_is_real,
-    },
-    batch_size=[batch_size, horizon],
-  )
+  real_fields: dict[str, torch.Tensor] = {
+    "action": window["action"][:, :-1],
+    "state": window["state"][:, 1:],
+    "motion_time": window["motion_time"][:, 1:].contiguous(),
+    "is_real": is_real,
+    "next_is_real": next_is_real,
+  }
+  if "pushed" in window.keys():
+    real_fields["pushed"] = window["pushed"][:, :-1].bool().contiguous()
+  real = TensorDict(real_fields, batch_size=[batch_size, horizon])
   return start.set("real", real)
 
 

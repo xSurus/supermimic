@@ -24,7 +24,9 @@ from supermimic.scripts.evaluate import pin_randomization
 from supermimic.scripts.grad_trust import (
   CONTACT_PHASES,
   FOOT_CONTACT_SENSOR,
+  _balance_warmup_chunks,
   _print_eps_report,
+  _select_next_warmup,
   _summarize_eps,
   add_foot_contact_sensor,
   classify_contact_phase,
@@ -219,7 +221,8 @@ def test_summarize_contact_warmup_and_bootstrap_slices():
   sign_s = torch.ones(7)
   real_frac = torch.ones(7)
   cos = torch.tensor([0.95, 0.9, 0.85, 0.8, 0.6, 0.3, 0.1])
-  boot_share = torch.tensor([0.90, 0.91, 0.92, 0.93, 0.94, 0.95, 0.96])
+  boot_share = torch.tensor([0.90, 0.91, 0.92, 0.93, 0.94, 0.95, 1.15])
+  steps_share = torch.tensor([0.20, 0.22, 0.24, 0.26, 0.28, 0.30, 0.35])
   cos_tb = torch.tensor([0.96, 0.96, 0.97, 0.97, 0.98, 0.98, 0.99])
   trust_nb = torch.tensor([0.70, 0.68, 0.65, 0.55, 0.30, 0.05, -0.02])
   contact_phase = torch.tensor([0, 1, 1, 2, 2, 3, 3])
@@ -233,6 +236,7 @@ def test_summarize_contact_warmup_and_bootstrap_slices():
     trust_soft=trust_m,
     sign_agrees=sign_m,
     boot_grad_share=boot_share,
+    steps_grad_share=steps_share,
     cos_tot_boot=cos_tb,
     trust_noboot=trust_nb,
     trust_noboot_soft=trust_nb,
@@ -242,9 +246,10 @@ def test_summarize_contact_warmup_and_bootstrap_slices():
     start_warmup=warmup,
   )
   assert out["median_boot_grad_share"] == pytest.approx(0.93)
+  assert out["median_steps_grad_share"] == pytest.approx(0.26)
   assert out["median_cos_tot_boot"] == pytest.approx(0.97)
   assert out["median_trust_noboot"] == pytest.approx(0.55)
-  assert out["bands"]["30-inf"]["boot_grad_share"] == pytest.approx(0.96)
+  assert out["bands"]["30-inf"]["boot_grad_share"] == pytest.approx(1.15)
   assert out["bands"]["30-inf"]["trust_noboot"] == pytest.approx(-0.02)
 
   assert tuple(out["by_contact_phase"].keys()) == CONTACT_PHASES
@@ -252,18 +257,41 @@ def test_summarize_contact_warmup_and_bootstrap_slices():
   assert out["by_contact_phase"]["impact"]["n"] == 2
   assert out["by_contact_phase"]["impact"]["frac_ge_10x"] == pytest.approx(0.5)
 
+  # Stratified steady (warmup>=25: idx 4,5,6) and RSI (warmup<=5: idx 0,1,2,3) slices.
+  assert out["by_contact_phase_steady"]["flight"]["n"] == 0
+  assert out["by_contact_phase_steady"]["double_support"]["n"] == 1
+  assert out["by_contact_phase_steady"]["impact"]["n"] == 2
+  assert out["by_contact_phase_rsi"]["flight"]["n"] == 1
+  assert out["by_contact_phase_rsi"]["single_support"]["n"] == 2
+  assert out["by_contact_phase_rsi"]["double_support"]["n"] == 1
+  assert out["by_contact_phase_rsi"]["impact"]["n"] == 0
+
   assert tuple(out["by_impact_count"].keys()) == ("0", "1", "2+")
   assert out["by_impact_count"]["2+"]["n"] == 3
+  assert out["by_impact_count_steady"]["0"]["n"] == 0
+  assert out["by_impact_count_steady"]["2+"]["n"] == 3
+  assert out["by_impact_count_rsi"]["0"]["n"] == 2
+  assert out["by_impact_count_rsi"]["1"]["n"] == 2
+  assert out["by_impact_count_rsi"]["2+"]["n"] == 0
 
   assert tuple(out["by_warmup"].keys()) == ("0", "5", "25", "100")
   assert out["by_warmup"]["100"]["n"] == 2
   assert out["by_warmup"]["100"]["p99_norm"] >= 12.0
 
-  # Single warmup age omits by_warmup.
+  # Single warmup age omits by_warmup and stratified steady/rsi slices.
   out_single = summarize(
-    norm_m, trust_m, value=torch.arange(7.0), start_warmup=torch.full((7,), 100)
+    norm_m,
+    trust_m,
+    value=torch.arange(7.0),
+    contact_phase=contact_phase,
+    impact_count=impact_count,
+    start_warmup=torch.full((7,), 100),
   )
   assert "by_warmup" not in out_single
+  assert "by_contact_phase_steady" not in out_single
+  assert "by_contact_phase_rsi" not in out_single
+  assert "by_impact_count_steady" not in out_single
+  assert "by_impact_count_rsi" not in out_single
 
   paired = summarize_paired(
     {
@@ -272,6 +300,7 @@ def test_summarize_contact_warmup_and_bootstrap_slices():
       "trust_soft": trust_m,
       "sign_agrees": sign_m,
       "contact_phase": contact_phase,
+      "start_warmup": warmup,
     },
     {
       "norm": norm_s,
@@ -286,6 +315,96 @@ def test_summarize_contact_warmup_and_bootstrap_slices():
   assert paired["by_contact_phase"]["impact"]["n"] == 2
   assert paired["by_contact_phase"]["flight"]["model_trust"] == pytest.approx(0.9)
   assert paired["by_contact_phase"]["flight"]["sim_trust"] == pytest.approx(0.92)
+  assert paired["by_contact_phase_steady"]["flight"]["n"] == 0
+  assert paired["by_contact_phase_steady"]["double_support"]["n"] == 1
+  assert paired["by_contact_phase_steady"]["impact"]["n"] == 2
+
+
+def test_summarize_eps_zero_outliers_and_report(capsys):
+  n = 100
+  d_ret = torch.full((n,), 1e-6)
+  d_ret[-2] = 2e-3
+  d_ret[-1] = 5e-2
+  base = {
+    "norm": torch.ones(n),
+    "trust": torch.full((n,), float("nan")),
+    "trust_soft": torch.full((n,), float("nan")),
+    "sign_agrees": torch.full((n,), float("nan")),
+    "value": torch.arange(float(n)),
+    "d_ret": d_ret,
+    "fell_base": torch.zeros(n, dtype=torch.bool),
+    "fell_any": torch.zeros(n, dtype=torch.bool),
+    "replay_real_frac": torch.ones(n),
+    "cos_model_sim": torch.ones(n),
+  }
+  s0 = _summarize_eps({"model": base, "sim": base}, 0.0, n)
+  m = s0["model"]
+  assert m["median_abs_d_ret"] == pytest.approx(1e-6)
+  assert m["p95_abs_d_ret"] == pytest.approx(1e-6)
+  assert m["p99_abs_d_ret"] == pytest.approx(2e-3)
+  assert m["max_abs_d_ret"] == pytest.approx(5e-2)
+  assert m["frac_gt_1e3_abs_d_ret"] == pytest.approx(0.02)
+
+  _print_eps_report(s0, 0.0, n, 0)
+  out_text = capsys.readouterr().out
+  assert "p99 2.00e-03" in out_text
+  assert "max 5.00e-02" in out_text
+  assert "frac(|d_ret|>1e-3) 0.0200" in out_text
+
+
+def test_balanced_warmup_backfill_helpers():
+  warmups = [0, 5, 25, 100]
+  # Tie breaking follows warmup_list order, then always picks the fewest valid starts.
+  counts = {0: 0, 5: 0, 25: 0, 100: 0}
+  assert _select_next_warmup(warmups, counts) == 0
+  counts[0] = 23
+  assert _select_next_warmup(warmups, counts) == 5
+  counts[5] = 25
+  counts[25] = 22
+  counts[100] = 24
+  # Backfill must target age 25 (count 22), NOT overfill age 0.
+  assert _select_next_warmup(warmups, counts) == 25
+  counts[25] += 24
+  assert _select_next_warmup(warmups, counts) == 0
+  counts[0] += 24
+  assert _select_next_warmup(warmups, counts) == 100
+
+  def _make_chunk(age: int, k: int) -> dict[str, dict[str, torch.Tensor]]:
+    entry = {
+      "norm": torch.full((k,), float(age + 1)),
+      "start_warmup": torch.full((k,), age, dtype=torch.long),
+    }
+    return {"model": entry, "sim": {key: val.clone() for key, val in entry.items()}}
+
+  # Simulate backfill chunks with uneven totals: {0: 47, 5: 25, 25: 46, 100: 49}.
+  chunks = [
+    _make_chunk(0, 23),
+    _make_chunk(5, 25),
+    _make_chunk(25, 22),
+    _make_chunk(100, 24),
+    _make_chunk(25, 24),
+    _make_chunk(0, 24),
+    _make_chunk(100, 25),
+  ]
+  balanced = _balance_warmup_chunks(chunks, target_n=100, warmup_list=warmups)
+  sw = balanced["model"]["start_warmup"]
+  assert sw.numel() == 100
+  for age in warmups:
+    assert int((sw == age).sum()) == 25
+
+  # Non-divisible target_n=10 with 4 ages -> counts [3, 3, 2, 2], each <= ceil(10/4)=3.
+  bal_10 = _balance_warmup_chunks(chunks, target_n=10, warmup_list=warmups)
+  sw_10 = bal_10["model"]["start_warmup"]
+  assert sw_10.numel() == 10
+  assert [int((sw_10 == age).sum()) for age in warmups] == [3, 3, 2, 2]
+
+  # Shortfall fallback when one age has fewer than quota still returns target_n starts.
+  short_chunks = [_make_chunk(0, 8), _make_chunk(100, 3)]
+  bal_short = _balance_warmup_chunks(short_chunks, target_n=10, warmup_list=[0, 100])
+  sw_short = bal_short["model"]["start_warmup"]
+  assert sw_short.numel() == 10
+  assert int((sw_short == 0).sum()) == 7
+  assert int((sw_short == 100).sum()) == 3
 
 
 def test_grad_trust_cli_parses_multi_eps_and_ls_iterations():
@@ -390,10 +509,12 @@ def test_trust_at_starts_multi_identical_starts_and_ls_iterations(tmp_path, caps
     ref_val = by_eps[0.0][source]["value"]
     ref_cos = by_eps[0.0][source]["cos_model_sim"]
     ref_boot = by_eps[0.0][source]["boot_grad_share"]
+    ref_steps = by_eps[0.0][source]["steps_grad_share"]
     assert (
       ref_norm.shape == (2,) and torch.isfinite(ref_norm).all() and (ref_norm > 0).all()
     )
     assert ref_boot.shape == (2,) and torch.isfinite(ref_boot).all()
+    assert ref_steps.shape == (2,) and torch.isfinite(ref_steps).all()
     for eps in eps_values:
       r = by_eps[eps][source]
       # Starts and gradients are computed once, so norm/value/cos/boot are identical across eps.
@@ -401,6 +522,7 @@ def test_trust_at_starts_multi_identical_starts_and_ls_iterations(tmp_path, caps
       assert torch.equal(r["value"], ref_val)
       assert torch.equal(r["cos_model_sim"], ref_cos)
       assert torch.equal(r["boot_grad_share"], ref_boot)
+      assert torch.equal(r["steps_grad_share"], ref_steps)
       assert r["foot_contacts"].shape == (2, 4, 2)
       assert r["foot_contacts"].dtype == torch.bool
       assert r["contact_phase"].shape == (2,)
@@ -439,19 +561,28 @@ def test_trust_at_starts_multi_identical_starts_and_ls_iterations(tmp_path, caps
   assert summary_0["model"]["median_trust"] is None
   assert summary_0["model"]["sign_agrees"] is None
   assert "by_contact_phase" in summary_005["model"]
+  assert "by_contact_phase_steady" in summary_005["model"]
+  assert "by_contact_phase_rsi" in summary_005["model"]
   assert "by_impact_count" in summary_005["model"]
+  assert "by_impact_count_steady" in summary_005["model"]
+  assert "by_impact_count_rsi" in summary_005["model"]
   assert "by_warmup" in summary_005["model"]
+  assert "median_steps_grad_share" in summary_005["model"]
   assert "by_contact_phase" in summary_005["paired"]
+  assert "by_contact_phase_steady" in summary_005["paired"]
 
   _print_eps_report(summary_005, 0.05, 2, 0)
   out_text = capsys.readouterr().out
-  assert "||g_V||/||g||=" in out_text
+  assert "||g_V||/||g_tot||=" in out_text
+  assert "||g_steps||/||g_tot||=" in out_text
   assert "noboot=" in out_text
   assert "by contact phase:" in out_text
+  assert "by contact phase (steady, warmup>=25):" in out_text
   assert "by warmup steps:" in out_text
   assert "paired (model bands):" in out_text
   assert "paired (sim bands):" in out_text
   assert "paired (contact phase):" in out_text
+  assert "paired (contact phase, steady warmup>=25):" in out_text
   assert "Spearman(G_m, G_s)=" in out_text
   assert "Jaccard >=3x=" in out_text
   assert "fell=" in out_text and "/" in out_text.split("fell=")[1].split()[0]

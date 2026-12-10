@@ -3,6 +3,7 @@
 from mjlab.tasks.registry import load_rl_cfg, register_mjlab_task
 
 from .env_cfgs import gencoord_env_cfg, maxcoord_env_cfg
+from .ppo_matched_cfg import register_matched_ppo_tasks
 
 # We reuse the RL config from the base tracking task
 BASE_TASK_ID = "Mjlab-Tracking-Flat-Unitree-G1"
@@ -28,3 +29,5 @@ try:
 except ValueError:
   # Already registered
   pass
+
+register_matched_ppo_tasks()

@@ -46,9 +46,13 @@ def build_mlp(
 class Dynamics(nn.Module):
   """Differentiable forward model: ``(rep_state, action, aux_state) -> (next_aux, next_rep)``.
 
-  ``action`` is the raw post-clamp policy output — same distribution the
-  policy sees back as ``last_action`` in its observation. Dynamics applies
+  ``action`` is the raw post-clamp policy output (same distribution the
+  policy sees back as ``last_action`` in its observation). Dynamics applies
   ``proc = action * scale + offset`` internally before normalization.
+
+  When ``action_history > 1``, ``action`` has shape ``(B, K, num_actions)``
+  holding the last ``K`` unprivileged policy actions ``[a_t, a_{t-1}, ..., a_{t-K+1}]``
+  without privileged delay knowledge.
   """
 
   def __init__(
@@ -59,11 +63,15 @@ class Dynamics(nn.Module):
     action_scale: torch.Tensor,
     action_offset: torch.Tensor,
     hidden_dims: tuple[int, ...],
+    action_history: int = 1,
   ):
     super().__init__()
+    if action_history < 1:
+      raise ValueError(f"action_history must be >= 1, got {action_history}")
 
     self.num_rep_state = representation.rep_state_dim
     self.num_actions = num_actions
+    self.action_history = action_history
     self.dt = representation.dt
     self._apply_prediction = representation.apply_prediction
 
@@ -74,7 +82,7 @@ class Dynamics(nn.Module):
     self.action_normalizer = _CudaGraphNormalization(num_actions)
 
     self.mlp = build_mlp(
-      self.num_rep_state + num_actions + sim_ctx_dim,
+      self.num_rep_state + num_actions * action_history + sim_ctx_dim,
       hidden_dims,
       output_dim=representation.prediction_dim,
     )
@@ -91,7 +99,15 @@ class Dynamics(nn.Module):
     sim_ctx: torch.Tensor,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     state_norm = self.state_normalizer(rep_state)
-    action_norm = self.action_normalizer(self.proc(action))
+    if self.action_history == 1:
+      action_norm = self.action_normalizer(self.proc(action))
+    else:
+      if action.ndim != 3 or action.shape[1] != self.action_history:
+        raise ValueError(
+          f"Dynamics with action_history={self.action_history} expects action shape "
+          f"(B, {self.action_history}, {self.num_actions}), got {tuple(action.shape)}"
+        )
+      action_norm = self.action_normalizer(self.proc(action)).flatten(start_dim=1)
     x = torch.cat([state_norm, action_norm, sim_ctx], dim=-1)
     with torch.autocast("cuda", torch.bfloat16, enabled=x.is_cuda):
       prediction = self.mlp(x).float()

@@ -27,6 +27,9 @@ class WorldModelLearnerCfg:
   num_batches: int = 10
   batch_size: int = 2048
   horizon: int = 8
+  mask_pushed_windows: bool = False
+  """When True, mask out rollout steps at and after any ``pushed`` transition
+  using capture-safe tensor masking in the WM loss."""
 
   # Loss Weights (Bryson's Rule) — integrated root pose, both representations
   nominal_error_root_pose_pos: float = 0.01
@@ -102,11 +105,18 @@ class WorldModelLearner:
     self.dynamics.train()
     for p in self._all_params:
       p.requires_grad_(True)
-    batches = torch.stack([td.select("state", "action", "sim_ctx") for td in data])
+    td_list = list(data)
+    keys = ("state", "action", "sim_ctx")
+    if self.cfg.mask_pushed_windows and td_list and "pushed" in td_list[0].keys():
+      keys = (*keys, "pushed")
+    batches = torch.stack([td.select(*keys) for td in td_list])
     return self._captured_update(batches)
 
   def _update_from(self, batches: TensorDict) -> dict[str, torch.Tensor]:
     stats = []
+    raw_hist = getattr(self.dynamics, "action_history", 1)
+    action_history = raw_hist if isinstance(raw_hist, int) else 1
+    start = action_history - 1
 
     for td in batches.unbind(0):
       full_states = td["state"]
@@ -115,21 +125,28 @@ class WorldModelLearner:
       all_rep_states = self._compiled_represent(full_states)
 
       all_aux_states = self.representation.extract_aux_state(full_states)
-      init_rep_state = all_rep_states[:, 0, :]
-      init_aux = all_aux_states[:, 0, :]
+      init_rep_state = all_rep_states[:, start, :]
+      init_aux = all_aux_states[:, start, :]
 
-      sim_ctx = td["sim_ctx"][:, 0]
+      sim_ctx = td["sim_ctx"][:, start]
 
       pred_rep_states, pred_aux_states = self._compiled_rollout(
         init_rep_state, actions, init_aux, sim_ctx
       )
 
+      if self.cfg.mask_pushed_windows and "pushed" in td.keys():
+        pushed_steps = td["pushed"][:, start:-1].bool()
+        valid_mask: torch.Tensor | None = pushed_steps.long().cumsum(dim=1) == 0
+      else:
+        valid_mask = None
+
       # 2. Vectorized Loss Calculation (always FP32, compiled for kernel fusion)
       loss_state, group_mse = self._compiled_compute_losses(
         pred_rep_states,
         pred_aux_states,
-        all_rep_states[:, 1:],
-        all_aux_states[:, 1:],
+        all_rep_states[:, start + 1 :],
+        all_aux_states[:, start + 1 :],
+        valid_mask,
       )
 
       # 3. Backprop
@@ -152,18 +169,30 @@ class WorldModelLearner:
     """Autoregressive rollout over the window's actions.
 
     The prediction from the last action is never scored, so the rollout stops
-    one step short.
+    one step short. When ``dynamics.action_history > 1``, the window carries
+    ``K - 1`` leading frames so each step feeds ``[a_k, a_{k-1}, ..., a_{k-K+1}]``.
 
     Returns:
       (pred_rep_states, pred_aux_states), stacked on dim 1.
     """
     rep_state, aux = init_rep_state, init_aux
+    raw_hist = getattr(self.dynamics, "action_history", 1)
+    action_history = raw_hist if isinstance(raw_hist, int) else 1
     pred_rep_states: list[torch.Tensor] = []
     pred_aux_states: list[torch.Tensor] = []
-    for k in range(actions.shape[1] - 1):
-      aux, rep_state = self.dynamics(rep_state, actions[:, k], aux, sim_ctx)
-      pred_rep_states.append(rep_state)
-      pred_aux_states.append(aux)
+    if action_history == 1:
+      for k in range(actions.shape[1] - 1):
+        aux, rep_state = self.dynamics(rep_state, actions[:, k], aux, sim_ctx)
+        pred_rep_states.append(rep_state)
+        pred_aux_states.append(aux)
+    else:
+      for k in range(action_history - 1, actions.shape[1] - 1):
+        action_window = torch.stack(
+          [actions[:, k - lag] for lag in range(action_history)], dim=1
+        )
+        aux, rep_state = self.dynamics(rep_state, action_window, aux, sim_ctx)
+        pred_rep_states.append(rep_state)
+        pred_aux_states.append(aux)
     return torch.stack(pred_rep_states, dim=1), torch.stack(pred_aux_states, dim=1)
 
   def _compute_losses(
@@ -172,6 +201,7 @@ class WorldModelLearner:
     pred_aux_states: torch.Tensor,
     gt_rep_states: torch.Tensor,
     gt_aux_states: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     # Squared error per named channel group. Bryson's rule scales each group by
     # its weight; the state loss is the plain mean over every channel.
@@ -179,7 +209,14 @@ class WorldModelLearner:
     pred_blocks = loss_blocks(pred_rep_states, pred_aux_states)
     gt_blocks = loss_blocks(gt_rep_states, gt_aux_states)
     sq_errs = {name: (pred_blocks[name] - gt_blocks[name]) ** 2 for name in pred_blocks}
-    group_mse = torch.stack([sq.mean() for sq in sq_errs.values()])
+    if valid_mask is None:
+      group_mse = torch.stack([sq.mean() for sq in sq_errs.values()])
+    else:
+      m = valid_mask.to(pred_rep_states.dtype).unsqueeze(-1)
+      valid_steps = m.sum().clamp(min=1.0)
+      group_mse = torch.stack(
+        [(sq * m).sum() / (valid_steps * sq.shape[-1]) for sq in sq_errs.values()]
+      )
     # Filled on the device: a captured update cannot copy from the host.
     widths = torch.stack(
       [group_mse.new_full((), sq.shape[-1]) for sq in sq_errs.values()]

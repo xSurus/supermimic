@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import cast
 
 import mjlab.envs.mdp as mdp
 import torch
 from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
-from mjlab.managers import ObservationGroupCfg, ObservationTermCfg
+from mjlab.envs.mdp import dr
+from mjlab.managers import EventTermCfg, ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.tasks.tracking.config.g1.env_cfgs import unitree_g1_flat_tracking_env_cfg
 from mjlab.tasks.tracking.mdp.commands import MotionCommand
+from mjlab.tasks.tracking.tracking_env_cfg import VELOCITY_RANGE
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 
 from supermimic.representations import (
@@ -19,6 +22,7 @@ from supermimic.representations import (
   motion_anchor_window,
   motion_goal_window,
 )
+from supermimic.sim_context import shared_effort_limits
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
 
@@ -235,4 +239,134 @@ def maxcoord_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
   cfg.observations["goal"] = _goal_obs_group()
 
+  return cfg
+
+
+# ---------------------------------------------------------------------------
+# Step 5 opt-in disturbance helpers (all disabled by default)
+# ---------------------------------------------------------------------------
+
+
+def enable_push_robot(
+  cfg: ManagerBasedRlEnvCfg,
+  *,
+  interval_range_s: tuple[float, float] = (1.0, 3.0),
+  velocity_range: dict[str, tuple[float, float]] | None = None,
+) -> ManagerBasedRlEnvCfg:
+  """Attach mjlab's ``push_robot`` velocity-push interval event to ``cfg``."""
+  cfg.events["push_robot"] = EventTermCfg(
+    func=mdp.push_by_setting_velocity,
+    mode="interval",
+    interval_range_s=interval_range_s,
+    params={"velocity_range": dict(velocity_range or VELOCITY_RANGE)},
+  )
+  return cfg
+
+
+def enable_action_delay(
+  cfg: ManagerBasedRlEnvCfg,
+  max_lag: int,
+  *,
+  min_lag: int = 0,
+  entity_name: str = "robot",
+) -> ManagerBasedRlEnvCfg:
+  """Configure command delay ``[min_lag, max_lag]`` on all actuators of ``entity_name``.
+
+  Clones each ``ActuatorCfg`` via ``dataclasses.replace`` so shared module-level
+  actuator constants are never mutated.
+  """
+  if max_lag < 0 or min_lag < 0 or min_lag > max_lag:
+    raise ValueError(
+      f"Invalid action delay lag bounds: min_lag={min_lag}, max_lag={max_lag}"
+    )
+  if max_lag == 0:
+    return cfg
+  entity_cfg = cfg.scene.entities[entity_name]
+  if entity_cfg.articulation is None:
+    raise ValueError(f"Entity '{entity_name}' has no articulation config")
+  actuators = tuple(
+    dataclasses.replace(act, delay_min_lag=min_lag, delay_max_lag=max_lag)
+    for act in entity_cfg.articulation.actuators
+  )
+  entity_cfg.articulation = dataclasses.replace(
+    entity_cfg.articulation, actuators=actuators
+  )
+  return cfg
+
+
+def enable_torso_mass_dr(
+  cfg: ManagerBasedRlEnvCfg,
+  *,
+  mass_range: tuple[float, float] = (-2.0, 5.0),
+  body_names: tuple[str, ...] = ("torso_link",),
+  operation: str = "add",
+) -> ManagerBasedRlEnvCfg:
+  """Attach opt-in startup ``torso_mass`` DR event (paired with ``BodyMassSpec``)."""
+  cfg.events["torso_mass"] = EventTermCfg(
+    mode="startup",
+    func=dr.body_mass,
+    params={
+      "asset_cfg": SceneEntityCfg("robot", body_names=body_names),
+      "operation": operation,
+      "ranges": mass_range,
+    },
+  )
+  return cfg
+
+
+def enable_whole_body_inertia_dr(
+  cfg: ManagerBasedRlEnvCfg,
+  *,
+  alpha_range: tuple[float, float] = (-0.1, 0.1),
+  body_names: tuple[str, ...] = (".*",),
+) -> ManagerBasedRlEnvCfg:
+  """Attach opt-in startup ``whole_body_inertia`` DR event (paired with ``PseudoInertiaMassSpec``)."""
+  cfg.events["whole_body_inertia"] = EventTermCfg(
+    mode="startup",
+    func=dr.pseudo_inertia,
+    params={
+      "asset_cfg": SceneEntityCfg("robot", body_names=body_names),
+      "alpha_range": alpha_range,
+    },
+  )
+  return cfg
+
+
+def enable_effort_scale_dr(
+  cfg: ManagerBasedRlEnvCfg,
+  *,
+  effort_limit_range: tuple[float, float] = (0.7, 1.3),
+) -> ManagerBasedRlEnvCfg:
+  """Attach opt-in startup ``effort_scale`` shared-scale torque DR event (1 sim_ctx dim)."""
+  cfg.events["effort_scale"] = EventTermCfg(
+    mode="startup",
+    func=shared_effort_limits,
+    params={
+      "asset_cfg": SceneEntityCfg("robot"),
+      "effort_limit_range": effort_limit_range,
+    },
+  )
+  return cfg
+
+
+def apply_step5_disturbances(
+  cfg: ManagerBasedRlEnvCfg,
+  *,
+  enable_pushes: bool = False,
+  action_delay_max_lag: int = 0,
+  enable_torso_mass: bool = False,
+  enable_whole_body_inertia: bool = False,
+  enable_effort_scale: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Apply any enabled Step 5 disturbance options onto ``cfg`` (no-op when all False/0)."""
+  if enable_pushes:
+    enable_push_robot(cfg)
+  if action_delay_max_lag > 0:
+    enable_action_delay(cfg, max_lag=action_delay_max_lag)
+  if enable_torso_mass:
+    enable_torso_mass_dr(cfg)
+  if enable_whole_body_inertia:
+    enable_whole_body_inertia_dr(cfg)
+  if enable_effort_scale:
+    enable_effort_scale_dr(cfg)
   return cfg

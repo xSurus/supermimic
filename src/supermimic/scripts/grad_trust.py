@@ -13,7 +13,7 @@ Reports both hard-termination real return J and smooth-survival return J_soft
 (``model_fd``), sign agreement, fall/replay-real-fraction diagnostics,
 symmetric paired model-vs-sim comparisons on identical start states, Step 4
 foot contact-phase bins, mixed-age warmup breakdowns, and critic-bootstrap
-gradient-share / no-bootstrap diagnostics.
+gradient-ratio (``||g_V||/||g_tot||``) / no-bootstrap diagnostics.
 """
 
 from __future__ import annotations
@@ -257,6 +257,7 @@ def summarize(
   fell_any: torch.Tensor | None = None,
   replay_real_frac: torch.Tensor | None = None,
   boot_grad_share: torch.Tensor | None = None,
+  steps_grad_share: torch.Tensor | None = None,
   cos_tot_boot: torch.Tensor | None = None,
   trust_noboot: torch.Tensor | None = None,
   trust_noboot_soft: torch.Tensor | None = None,
@@ -266,7 +267,12 @@ def summarize(
   start_warmup: torch.Tensor | None = None,
 ) -> dict:
   """Median trust per norm band (in batch medians), value tercile, and optional
-  contact-phase, impact-count, warmup-age, and critic-bootstrap slices."""
+  contact-phase, impact-count, warmup-age, and critic-bootstrap slices.
+
+  ``boot_grad_share`` is the ratio ``||g_V|| / ||g_tot||`` (not a percentage:
+  cancellation between ``g_steps`` and ``g_V`` can push it above ``1.0``), and
+  ``steps_grad_share`` is the corresponding ratio ``||g_steps|| / ||g_tot||``.
+  """
   median = norm.median()
   rel = norm / median if float(median) > 0.0 else torch.zeros_like(norm)
   bands = {}
@@ -323,6 +329,8 @@ def summarize(
     out["replay_real_frac"] = float(replay_real_frac.mean())
   if boot_grad_share is not None:
     out["median_boot_grad_share"] = _nanmedian(boot_grad_share)
+  if steps_grad_share is not None:
+    out["median_steps_grad_share"] = _nanmedian(steps_grad_share)
   if cos_tot_boot is not None:
     out["median_cos_tot_boot"] = _nanmedian(cos_tot_boot)
   if trust_noboot is not None:
@@ -331,6 +339,14 @@ def summarize(
     out["median_trust_noboot_soft"] = _nanmedian(trust_noboot_soft)
   if sign_agrees_noboot is not None:
     out["sign_agrees_noboot"] = _frac(sign_agrees_noboot)
+  steady_mask: torch.Tensor | None = None
+  rsi_mask: torch.Tensor | None = None
+  has_multi_age_warmup = False
+  if start_warmup is not None:
+    steady_mask = start_warmup >= 25
+    rsi_mask = start_warmup <= 5
+    has_multi_age_warmup = bool(steady_mask.any()) and bool(rsi_mask.any())
+
   if contact_phase is not None:
     out["by_contact_phase"] = {
       name: _group_row(
@@ -348,6 +364,40 @@ def summarize(
       )
       for i, name in enumerate(CONTACT_PHASES)
     }
+    if has_multi_age_warmup:
+      assert steady_mask is not None and rsi_mask is not None
+      out["by_contact_phase_steady"] = {
+        name: _group_row(
+          (contact_phase == i) & steady_mask,
+          norm,
+          rel,
+          trust,
+          trust_soft,
+          model_fd_trust,
+          sign_agrees,
+          fell_base,
+          fell_any,
+          boot_grad_share,
+          trust_noboot,
+        )
+        for i, name in enumerate(CONTACT_PHASES)
+      }
+      out["by_contact_phase_rsi"] = {
+        name: _group_row(
+          (contact_phase == i) & rsi_mask,
+          norm,
+          rel,
+          trust,
+          trust_soft,
+          model_fd_trust,
+          sign_agrees,
+          fell_base,
+          fell_any,
+          boot_grad_share,
+          trust_noboot,
+        )
+        for i, name in enumerate(CONTACT_PHASES)
+      }
   if impact_count is not None:
     impact_masks = {
       "0": impact_count == 0,
@@ -370,6 +420,40 @@ def summarize(
       )
       for label, m in impact_masks.items()
     }
+    if has_multi_age_warmup:
+      assert steady_mask is not None and rsi_mask is not None
+      out["by_impact_count_steady"] = {
+        label: _group_row(
+          m & steady_mask,
+          norm,
+          rel,
+          trust,
+          trust_soft,
+          model_fd_trust,
+          sign_agrees,
+          fell_base,
+          fell_any,
+          boot_grad_share,
+          trust_noboot,
+        )
+        for label, m in impact_masks.items()
+      }
+      out["by_impact_count_rsi"] = {
+        label: _group_row(
+          m & rsi_mask,
+          norm,
+          rel,
+          trust,
+          trust_soft,
+          model_fd_trust,
+          sign_agrees,
+          fell_base,
+          fell_any,
+          boot_grad_share,
+          trust_noboot,
+        )
+        for label, m in impact_masks.items()
+      }
   if start_warmup is not None:
     ages = sorted({int(w) for w in start_warmup.tolist()})
     if len(ages) > 1:
@@ -483,37 +567,33 @@ def summarize_paired(
   }
   contact_phase = model_r.get("contact_phase")
   if contact_phase is not None:
-    out["by_contact_phase"] = {
-      name: {
-        "n": int((contact_phase == i).sum()),
-        "model_trust": (
-          _nanmedian(model_r["trust"][contact_phase == i])
-          if (contact_phase == i).any()
-          else None
-        ),
-        "sim_trust": (
-          _nanmedian(sim_r["trust"][contact_phase == i])
-          if (contact_phase == i).any()
-          else None
-        ),
-        "median_norm_ratio": (
-          _nanmedian(norm_ratio[contact_phase == i])
-          if (contact_phase == i).any()
-          else None
-        ),
-        "median_cos": (
-          _nanmedian(cos_model_sim[contact_phase == i])
-          if (contact_phase == i).any()
-          else None
-        ),
-        "jaccard_ge_3x": (
-          _jaccard(rel_m[contact_phase == i] >= 3.0, rel_s[contact_phase == i] >= 3.0)
-          if (contact_phase == i).any()
-          else None
-        ),
-      }
-      for i, name in enumerate(CONTACT_PHASES)
-    }
+
+    def _paired_contact_phase(extra: torch.Tensor | None = None) -> dict:
+      rows = {}
+      for i, name in enumerate(CONTACT_PHASES):
+        m = contact_phase == i
+        if extra is not None:
+          m = m & extra
+        any_m = bool(m.any())
+        rows[name] = {
+          "n": int(m.sum()),
+          "model_trust": _nanmedian(model_r["trust"][m]) if any_m else None,
+          "sim_trust": _nanmedian(sim_r["trust"][m]) if any_m else None,
+          "median_norm_ratio": _nanmedian(norm_ratio[m]) if any_m else None,
+          "median_cos": _nanmedian(cos_model_sim[m]) if any_m else None,
+          "jaccard_ge_3x": (
+            _jaccard(rel_m[m] >= 3.0, rel_s[m] >= 3.0) if any_m else None
+          ),
+        }
+      return rows
+
+    out["by_contact_phase"] = _paired_contact_phase()
+    start_warmup = model_r.get("start_warmup")
+    if start_warmup is not None:
+      steady_mask = start_warmup >= 25
+      rsi_mask = start_warmup <= 5
+      if bool(steady_mask.any()) and bool(rsi_mask.any()):
+        out["by_contact_phase_steady"] = _paired_contact_phase(steady_mask)
   return out
 
 
@@ -813,6 +893,9 @@ def trust_at_starts_multi(
     boot_share = torch.where(
       norm_tot > 1e-12, norm_boot / norm_tot.clamp_min(1e-12), nan
     )
+    steps_share = torch.where(
+      norm_tot > 1e-12, norm_steps / norm_tot.clamp_min(1e-12), nan
+    )
     tot_flat = tot_s.permute(1, 0, 2).reshape(n, -1)
     boot_flat = boot_s.permute(1, 0, 2).reshape(n, -1)
     cos_tb = torch.where(
@@ -827,6 +910,7 @@ def trust_at_starts_multi(
       norm_steps,
       max_abs_steps,
       boot_share,
+      steps_share,
       cos_tb,
     )
 
@@ -837,6 +921,7 @@ def trust_at_starts_multi(
     norm_m_steps,
     max_abs_m_steps,
     boot_share_m,
+    steps_share_m,
     cos_tb_m,
   ) = _grad_metrics(grads_model, grads_model_steps)
   (
@@ -846,6 +931,7 @@ def trust_at_starts_multi(
     norm_s_steps,
     max_abs_s_steps,
     boot_share_s,
+    steps_share_s,
     cos_tb_s,
   ) = _grad_metrics(grads_sim, grads_sim_steps)
 
@@ -874,6 +960,7 @@ def trust_at_starts_multi(
       norm_steps,
       max_abs_steps,
       boot_share,
+      steps_share,
       cos_tb,
       ret,
       ret_soft,
@@ -889,6 +976,7 @@ def trust_at_starts_multi(
         norm_m_steps,
         max_abs_m_steps,
         boot_share_m,
+        steps_share_m,
         cos_tb_m,
         ret_m,
         ret_soft_m,
@@ -904,6 +992,7 @@ def trust_at_starts_multi(
         norm_s_steps,
         max_abs_s_steps,
         boot_share_s,
+        steps_share_s,
         cos_tb_s,
         ret_s,
         ret_soft_s,
@@ -927,6 +1016,7 @@ def trust_at_starts_multi(
         "norm": norm,
         "norm_steps": norm_steps,
         "boot_grad_share": boot_share,
+        "steps_grad_share": steps_share,
         "cos_tot_boot": cos_tb,
         "trust": trust,
         "trust_soft": trust_soft,
@@ -998,16 +1088,63 @@ def trust_at_starts(
   )[float(eps)]
 
 
-def _concat_chunks(
-  chunks: list[dict[str, dict[str, torch.Tensor]]], target_n: int
+def _select_next_warmup(
+  warmup_list: Sequence[int], counts_by_age: dict[int, int]
+) -> int:
+  """Pick the warmup age with the fewest collected valid starts (ties broken by
+  ``warmup_list`` order)."""
+  return min(warmup_list, key=lambda w: counts_by_age.get(w, 0))
+
+
+def _warmup_quotas(warmup_list: Sequence[int], target_n: int) -> dict[int, int]:
+  """Balanced per-age target counts summing to ``target_n``, each at most
+  ``ceil(target_n / len(unique_warmups))``."""
+  unique = list(dict.fromkeys(int(w) for w in warmup_list))
+  base, rem = divmod(target_n, len(unique))
+  return {w: base + (1 if i < rem else 0) for i, w in enumerate(unique)}
+
+
+def _balance_warmup_chunks(
+  chunks: list[dict[str, dict[str, torch.Tensor]]],
+  target_n: int,
+  warmup_list: Sequence[int],
 ) -> dict[str, dict[str, torch.Tensor]]:
-  out: dict[str, dict[str, torch.Tensor]] = {}
+  """Concatenate chunks and trim to ``target_n`` while balancing per-age counts
+  (up to ``ceil(target_n / len(unique_warmups))`` per age)."""
+  full: dict[str, dict[str, torch.Tensor]] = {}
   for source in ("model", "sim"):
     keys = chunks[0][source].keys()
-    out[source] = {
-      k: torch.cat([c[source][k] for c in chunks], dim=0)[:target_n] for k in keys
+    full[source] = {k: torch.cat([c[source][k] for c in chunks], dim=0) for k in keys}
+
+  unique = list(dict.fromkeys(int(w) for w in warmup_list))
+  total_n = int(full["model"]["norm"].shape[0])
+  if len(unique) <= 1 or "start_warmup" not in full["model"] or total_n <= target_n:
+    return {
+      source: {k: v[:target_n] for k, v in r.items()} for source, r in full.items()
     }
-  return out
+
+  start_warmup = full["model"]["start_warmup"]
+  quotas = _warmup_quotas(unique, target_n)
+  selected_parts: list[torch.Tensor] = []
+  leftover_parts: list[torch.Tensor] = []
+  for w in unique:
+    idx_w = (start_warmup == w).nonzero(as_tuple=True)[0]
+    q = quotas[w]
+    selected_parts.append(idx_w[:q])
+    if idx_w.numel() > q:
+      leftover_parts.append(idx_w[q:])
+
+  selected = (
+    torch.cat(selected_parts, dim=0)
+    if selected_parts
+    else torch.empty(0, dtype=torch.long)
+  )
+  shortfall = target_n - int(selected.numel())
+  if shortfall > 0 and leftover_parts:
+    leftover = torch.cat(leftover_parts, dim=0)[:shortfall]
+    selected = torch.cat([selected, leftover], dim=0)
+  selected = selected.sort().values
+  return {source: {k: v[selected] for k, v in r.items()} for source, r in full.items()}
 
 
 def _summarize_eps(
@@ -1026,6 +1163,7 @@ def _summarize_eps(
       fell_any=r["fell_any"],
       replay_real_frac=r["replay_real_frac"],
       boot_grad_share=r.get("boot_grad_share"),
+      steps_grad_share=r.get("steps_grad_share"),
       cos_tot_boot=r.get("cos_tot_boot"),
       trust_noboot=r.get("trust_noboot"),
       trust_noboot_soft=r.get("trust_noboot_soft"),
@@ -1035,9 +1173,19 @@ def _summarize_eps(
       start_warmup=r.get("start_warmup"),
     )
     # With --eps 0 these measure the noise floor between copies; see trust_at_starts_multi.
-    summary["median_abs_d_ret"] = float(r["d_ret"].abs().median())
-    summary["p95_abs_d_ret"] = float(
-      r["d_ret"].abs().sort().values[int(0.95 * (actual_starts - 1))]
+    abs_d_ret = r["d_ret"].abs()
+    sorted_abs = abs_d_ret.sort().values
+    n_abs = sorted_abs.numel()
+    summary["median_abs_d_ret"] = float(abs_d_ret.median()) if n_abs > 0 else 0.0
+    summary["p95_abs_d_ret"] = (
+      float(sorted_abs[int(0.95 * (n_abs - 1))]) if n_abs > 0 else 0.0
+    )
+    summary["p99_abs_d_ret"] = (
+      float(sorted_abs[int(0.99 * (n_abs - 1))]) if n_abs > 0 else 0.0
+    )
+    summary["max_abs_d_ret"] = float(sorted_abs[-1]) if n_abs > 0 else 0.0
+    summary["frac_gt_1e3_abs_d_ret"] = (
+      float((abs_d_ret > 1e-3).float().mean()) if n_abs > 0 else 0.0
     )
     out[source] = summary
   out["paired"] = summarize_paired(
@@ -1055,12 +1203,20 @@ def _print_eps_report(
       print(
         f"\n{source} states (eps=0 noise floor, n={actual_starts}): "
         f"median |J+ - J-| {s['median_abs_d_ret']:.2e}, "
-        f"p95 |J+ - J-| {s['p95_abs_d_ret']:.2e}"
+        f"p95 {s['p95_abs_d_ret']:.2e}, "
+        f"p99 {s['p99_abs_d_ret']:.2e}, "
+        f"max {s['max_abs_d_ret']:.2e}, "
+        f"frac(|d_ret|>1e-3) {s['frac_gt_1e3_abs_d_ret']:.4f}"
       )
       continue
     boot_str = (
-      f", ||g_V||/||g||={_fmt(s.get('median_boot_grad_share'))}"
+      f", ||g_V||/||g_tot||={_fmt(s.get('median_boot_grad_share'))}"
       if "median_boot_grad_share" in s
+      else ""
+    )
+    steps_str = (
+      f", ||g_steps||/||g_tot||={_fmt(s.get('median_steps_grad_share'))}"
+      if "median_steps_grad_share" in s
       else ""
     )
     nb_str = (
@@ -1073,7 +1229,7 @@ def _print_eps_report(
       f"median trust {_fmt(s['median_trust'])} (soft {_fmt(s['median_trust_soft'])}"
       f"{nb_str}), sign {_fmt(s['sign_agrees'])}, "
       f"G_med={s['median_norm']:.3e}, top0.5%_sq={s['top_0p5_sq_share']:.3f}"
-      f"{boot_str}, median |J+ - J-| {s['median_abs_d_ret']:.2e}"
+      f"{boot_str}{steps_str}, median |J+ - J-| {s['median_abs_d_ret']:.2e}"
     )
     for band, row in s["bands"].items():
       t = _fmt(row["trust"])
@@ -1087,7 +1243,7 @@ def _print_eps_report(
       elif row["replay_real_frac"] is not None:
         extra += f"  real_frac={row['replay_real_frac']:.2f}"
       if "boot_grad_share" in row:
-        extra += f"  gV={_fmt(row['boot_grad_share'], '.2f')}"
+        extra += f"  gV/g={_fmt(row['boot_grad_share'], '.2f')}"
       if "trust_noboot" in row:
         extra += f"  nb={_fmt(row['trust_noboot'])}"
       print(
@@ -1097,6 +1253,13 @@ def _print_eps_report(
     if "by_contact_phase" in s:
       print("  by contact phase:")
       for phase, row in s["by_contact_phase"].items():
+        print(
+          f"    {phase:>14s}  n={row['n']:5d}  trust={_fmt(row['trust'])}  "
+          f"G_med={_fmt(row['median_norm'], '.3e')}  >=3x={_fmt(row['frac_ge_3x'], '.2f')}"
+        )
+    if "by_contact_phase_steady" in s:
+      print("  by contact phase (steady, warmup>=25):")
+      for phase, row in s["by_contact_phase_steady"].items():
         print(
           f"    {phase:>14s}  n={row['n']:5d}  trust={_fmt(row['trust'])}  "
           f"G_med={_fmt(row['median_norm'], '.3e')}  >=3x={_fmt(row['frac_ge_3x'], '.2f')}"
@@ -1141,6 +1304,14 @@ def _print_eps_report(
     if "by_contact_phase" in p:
       print("\npaired (contact phase):")
       for phase, row in p["by_contact_phase"].items():
+        print(
+          f"  {phase:>14s}  n={row['n']:5d}  model={_fmt(row['model_trust'])}  "
+          f"sim={_fmt(row['sim_trust'])}  ratio={_fmt(row['median_norm_ratio'])}  "
+          f"cos={_fmt(row['median_cos'])}"
+        )
+    if "by_contact_phase_steady" in p:
+      print("\npaired (contact phase, steady warmup>=25):")
+      for phase, row in p["by_contact_phase_steady"].items():
         print(
           f"  {phase:>14s}  n={row['n']:5d}  model={_fmt(row['model_trust'])}  "
           f"sim={_fmt(row['sim_trust'])}  ratio={_fmt(row['median_norm_ratio'])}  "
@@ -1206,12 +1377,15 @@ def grad_trust(task_id: str, cfg: GradTrustConfig) -> dict:
   all_chunks: dict[float, list[dict[str, dict[str, torch.Tensor]]]] = {
     e: [] for e in eps_list
   }
+  unique_warmups = list(dict.fromkeys(warmup_list))
+  quotas_by_age = _warmup_quotas(unique_warmups, cfg.num_starts)
+  counts_by_age: dict[int, int] = {w: 0 for w in unique_warmups}
   collected = 0
   filtered_count = 0
-  max_rounds = math.ceil(cfg.num_starts / chunk_n) + max(3, len(warmup_list))
+  max_rounds = math.ceil(cfg.num_starts / chunk_n) + max(3, 2 * len(unique_warmups))
   first_eps = eps_list[0]
-  for round_idx in range(max_rounds):
-    w_steps = warmup_list[round_idx % len(warmup_list)]
+  for _ in range(max_rounds):
+    w_steps = _select_next_warmup(unique_warmups, counts_by_age)
     raw_by_eps = trust_at_starts_multi(
       env,
       wm,
@@ -1235,18 +1409,25 @@ def grad_trust(task_id: str, cfg: GradTrustConfig) -> dict:
           {s: {k: v[keep].cpu() for k, v in r.items()} for s, r in raw.items()}
         )
     if keep.any():
-      collected += int(keep.sum())
-    if collected >= cfg.num_starts:
+      n_keep = int(keep.sum())
+      collected += n_keep
+      counts_by_age[w_steps] += n_keep
+    usable = sum(min(counts_by_age[w], quotas_by_age[w]) for w in unique_warmups)
+    if usable >= cfg.num_starts:
       break
 
   per_eps_tensors: dict[float, dict[str, dict[str, torch.Tensor]]] = {}
   if collected > 0:
     for e in eps_list:
-      per_eps_tensors[e] = _concat_chunks(valid_chunks[e], cfg.num_starts)
+      per_eps_tensors[e] = _balance_warmup_chunks(
+        valid_chunks[e], cfg.num_starts, unique_warmups
+      )
   else:
     print("[WARN] All sampled starts were within H frames of clip end; keeping all.")
     for e in eps_list:
-      per_eps_tensors[e] = _concat_chunks(all_chunks[e], cfg.num_starts)
+      per_eps_tensors[e] = _balance_warmup_chunks(
+        all_chunks[e], cfg.num_starts, unique_warmups
+      )
   actual_starts = int(per_eps_tensors[first_eps]["model"]["norm"].numel())
 
   base_meta: dict = {

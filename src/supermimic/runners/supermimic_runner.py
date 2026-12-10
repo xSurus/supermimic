@@ -102,6 +102,22 @@ class SuperMimicRunnerCfg:
   ('return' drives mjlab's 'external' mode)."""
   return_sampler: ReturnSamplerCfg = field(default_factory=ReturnSamplerCfg)
 
+  # Step 5 opt-in disturbance and robustness controls (all disabled by default).
+  enable_pushes: bool = False
+  """Enable interval velocity pushes (``push_robot``) and ``pushed`` buffer tracking."""
+  detach_pushed_dmo: bool = False
+  """In DMO replay, detach the carried post-push state across pushed transitions."""
+  action_delay_max_lag: int = 0
+  """Maximum actuator command delay lag (0 disables command latency)."""
+  dynamics_action_history: int = 1
+  """Number of unprivileged past actions ``[a_t, ..., a_{t-K+1}]`` fed to Dynamics."""
+  enable_torso_mass_dr: bool = False
+  """Enable opt-in torso payload mass DR (``torso_mass`` / ``BodyMassSpec``)."""
+  enable_whole_body_inertia_dr: bool = False
+  """Enable opt-in whole-body ``pseudo_inertia`` DR (``PseudoInertiaMassSpec``)."""
+  enable_effort_scale_dr: bool = False
+  """Enable opt-in shared-scale torque-limit DR (``effort_scale`` / ``EffortScaleSpec``)."""
+
 
 @dataclass
 class WorldModel:
@@ -177,6 +193,7 @@ def build_world_model(
     action_scale,
     action_offset,
     hidden_dims=cfg.dynamics_hidden_dims,
+    action_history=cfg.dynamics_action_history,
   ).to(device)
 
   return WorldModel(
@@ -232,9 +249,7 @@ def on_policy_block(step: int, horizon: int) -> bool:
   return (step + 1) % (horizon + 1) == 0
 
 
-def should_save_checkpoint(
-  step: int, save_interval: int, max_iterations: int
-) -> bool:
+def should_save_checkpoint(step: int, save_interval: int, max_iterations: int) -> bool:
   """Save every ``save_interval`` steps and always on the final step."""
   return step % save_interval == 0 or step == max_iterations - 1
 
@@ -351,10 +366,58 @@ class SuperMimicRunner:
   @property
   def _stores_actor_obs(self) -> bool:
     """The buffer carries the real sensor only for its sole reader, the
-    history warm-start (``sample_start``)."""
+    history warm-start (``sample_start`` / ``sample_replay_window``)."""
     return (
       self._representation.actor_obs_mode == "proprio" and self.cfg.history_length > 1
     )
+
+  def _has_push_event(self) -> bool:
+    env = getattr(self, "env", None)
+    if env is None:
+      return False
+    unwrapped = getattr(env, "unwrapped", env)
+    event_mgr = getattr(unwrapped, "event_manager", None)
+    if event_mgr is None:
+      return False
+    return "push_robot" in getattr(event_mgr, "active_terms", {}).get("interval", ())
+
+  @property
+  def _stores_pushed(self) -> bool:
+    """Store per-step ``pushed`` flags only when pushes or push handling are active."""
+    wm_cfg = getattr(self.cfg, "wm", None)
+    return (
+      bool(getattr(self.cfg, "enable_pushes", False))
+      or bool(getattr(wm_cfg, "mask_pushed_windows", False))
+      or bool(getattr(self.cfg, "detach_pushed_dmo", False))
+      or self._has_push_event()
+    )
+
+  def _predict_step_pushed(self) -> torch.Tensor:
+    """Predict which envs will receive ``push_robot`` during the upcoming ``env.step()``.
+
+    ``EventManager.apply(mode="interval", dt=step_dt)`` decrements
+    ``_interval_term_time_left[idx]`` by ``step_dt`` and triggers on envs with
+    ``time_left < 1e-6``. Computing this mask before ``env.step()`` requires zero
+    host syncs and works with mjlab's standard ``push_by_setting_velocity``.
+    """
+    unwrapped = self.env.unwrapped
+    event_mgr = getattr(unwrapped, "event_manager", None)
+    if event_mgr is None:
+      return torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.device)
+    interval_names = event_mgr.active_terms.get("interval", ())
+    if "push_robot" not in interval_names:
+      return torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.device)
+    idx = interval_names.index("push_robot")
+    term_cfg = event_mgr._mode_term_cfgs["interval"][idx]
+    time_left = event_mgr._interval_term_time_left[idx]
+    will_fire = (time_left - unwrapped.step_dt) < 1e-6
+    if term_cfg.is_global_time:
+      return (
+        will_fire.to(device=self.device, dtype=torch.bool)
+        .expand(self.env.num_envs)
+        .clone()
+      )
+    return will_fire.to(device=self.device, dtype=torch.bool).clone()
 
   def _buffer_schema(self) -> dict[str, FieldSpec]:
     """Replay buffer fields."""
@@ -370,6 +433,8 @@ class SuperMimicRunner:
       schema["actor_obs"] = FieldSpec(
         self._representation.proprio_obs_dim(self._num_actions)
       )
+    if self._stores_pushed:
+      schema["pushed"] = FieldSpec(dtype=torch.bool)
     schema["sim_ctx"] = FieldSpec(self._sim_context.output_dim)
     return schema
 
@@ -387,6 +452,7 @@ class SuperMimicRunner:
 
     raw_actions = actions.detach().clone()
     prev_action = self.action_manager.action.clone()
+    pushed = self._predict_step_pushed() if self._stores_pushed else None
 
     next_obs, rewards, dones, extras = self.env.step(actions)
 
@@ -405,6 +471,8 @@ class SuperMimicRunner:
       "truncated": truncated,
       **extra_fields,
     }
+    if pushed is not None:
+      fields["pushed"] = pushed
     self.replay_buffer.insert(TensorDict(fields, batch_size=[self.env.num_envs]))
 
     self._pending_norm_updates.append(
@@ -482,6 +550,7 @@ class SuperMimicRunner:
       task_specs=self._active_task_specs,
       history_length=self.cfg.history_length,
       termination_softness=self.cfg.termination_softness,
+      detach_pushed_dmo=self.cfg.detach_pushed_dmo,
     )
     if torch.cuda.is_available():
       self.wm_env.step = torch.compile(self.wm_env.step)
@@ -618,15 +687,16 @@ class SuperMimicRunner:
 
     policy_cfg = self.cfg.policy
     replay = self.cfg.states_from != "model"
-    if replay and self.cfg.history_length > 1:
-      raise ValueError("states_from='sim'/'model-fresh' supports history_length=1")
     if self.cfg.dmo_hold and not replay:
       raise ValueError("dmo_hold needs states_from='sim' or 'model-fresh'")
-    # Replay needs a full window per env before the first policy update. World
-    # model updates keep the baseline's schedule either way.
-    policy_fill = self.cfg.wm.horizon
+    action_history = self.cfg.dynamics_action_history
+    wm_window_len = self.cfg.wm.horizon + action_history - 1
+    prefix = max(self.cfg.history_length, action_history) - 1
+    # Replay needs a full window (plus any obs/action history prefix) per env
+    # before the first policy update.
+    policy_fill = wm_window_len
     if replay:
-      policy_fill = max(policy_fill, policy_cfg.horizon + 1)
+      policy_fill = max(policy_fill, prefix + policy_cfg.horizon + 1)
     if policy_fill > self.cfg.buffer_size:
       raise ValueError(
         f"buffer_size {self.cfg.buffer_size} cannot hold the {policy_fill} frames "
@@ -640,9 +710,14 @@ class SuperMimicRunner:
           policy_cfg.horizon,
           policy_cfg.batch_size,
           replay_states=self.cfg.states_from == "sim",
+          history_length=self.cfg.history_length,
+          action_history=action_history,
         )
       return sample_start(
-        self.replay_buffer, self.cfg.history_length, policy_cfg.batch_size
+        self.replay_buffer,
+        self.cfg.history_length,
+        policy_cfg.batch_size,
+        action_history=action_history,
       )
 
     def update_policy() -> None:
@@ -665,11 +740,11 @@ class SuperMimicRunner:
       num_collected_steps += self.step()
 
       for _ in range(should_train(step)):
-        if self.replay_buffer.num_transitions < self.cfg.wm.horizon:
+        if self.replay_buffer.num_transitions < wm_window_len:
           continue
 
         data = (
-          self.replay_buffer.sample(self.cfg.wm.horizon, self.cfg.wm.batch_size)
+          self.replay_buffer.sample(wm_window_len, self.cfg.wm.batch_size)
           for _ in range(self.cfg.wm.num_batches)
         )
 
