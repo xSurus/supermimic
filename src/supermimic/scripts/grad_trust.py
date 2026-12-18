@@ -50,7 +50,7 @@ from supermimic.scripts.evaluate import (
   load_run,
   pin_randomization,
 )
-from supermimic.scripts.train_utils import setup_device
+from supermimic.scripts.train_utils import disable_sim_overflow_warnings, setup_device
 from supermimic.utils.sim_clone import restore, snapshot
 from supermimic.utils.wandb_artifacts import download_artifact_cached
 
@@ -1361,6 +1361,7 @@ def grad_trust(task_id: str, cfg: GradTrustConfig) -> dict:
     chunk_n = min(chunk_n, max(1, math.ceil(cfg.num_starts / len(warmup_list))))
   env_cfg.scene.num_envs = 3 * chunk_n
   env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=env_cfg, device=device))
+  disable_sim_overflow_warnings(env)
 
   wm = build_world_model(runner_cfg, env, device)
   actor, model_dir, artifact = load_checkpoint(

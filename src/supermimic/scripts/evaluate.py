@@ -24,7 +24,7 @@ from mjlab.utils.wrappers import VideoRecorder
 import supermimic.tasks  # noqa: F401
 from supermimic.runners.run_config import check_representation_matches, load_runner_cfg
 from supermimic.runners.supermimic_runner import build_actor, build_world_model
-from supermimic.scripts.train_utils import setup_device
+from supermimic.scripts.train_utils import disable_sim_overflow_warnings, setup_device
 from supermimic.tasks.task_spec import build_actor_obs_td
 from supermimic.utils.wandb_artifacts import download_artifact_cached
 
@@ -479,6 +479,7 @@ def evaluate(task_id: str, cfg: EvaluateConfig) -> dict:
   base = ManagerBasedRlEnv(
     cfg=env_cfg, device=device, render_mode="rgb_array" if cfg.video else None
   )
+  disable_sim_overflow_warnings(base)
   if cfg.video:
     base = VideoRecorder(
       base,

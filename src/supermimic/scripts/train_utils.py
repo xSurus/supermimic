@@ -40,10 +40,35 @@ def setup_device(device: str | None = None) -> str:
   return device or ("cuda:0" if torch.cuda.is_available() else "cpu")
 
 
+def disable_sim_overflow_warnings(env: object) -> bool:
+  """Silence MuJoCo Warp per-world ``wp.printf`` overflow warnings on ``env``.
+
+  MuJoCo Warp defaults ``wp_model.opt.warn_overflow`` to ``OverflowType.ALL``
+  and bakes that bitmask into Warp kernels via ``wp.static``. When CUDA graphs
+  are active, re-captures them so the silent kernels take effect. Returns True
+  if ``warn_overflow`` was cleared.
+  """
+  base = getattr(env, "unwrapped", env)
+  sim = getattr(base, "sim", None)
+  wp_model = getattr(sim, "wp_model", None)
+  wp_opt = getattr(wp_model, "opt", None)
+  if wp_opt is None or not hasattr(wp_opt, "warn_overflow"):
+    return False
+  if wp_opt.warn_overflow == 0:
+    return False
+  wp_opt.warn_overflow = 0
+  if getattr(sim, "use_cuda_graph", False) and callable(
+    getattr(sim, "create_graph", None)
+  ):
+    sim.create_graph()
+  return True
+
+
 def create_env(
   env_cfg: ManagerBasedRlEnvCfg, num_envs: int, device: str
 ) -> RslRlVecEnvWrapper:
   """Set ``env_cfg.scene.num_envs`` and build a wrapped RL environment."""
   env_cfg.scene.num_envs = num_envs
   env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
+  disable_sim_overflow_warnings(env)
   return RslRlVecEnvWrapper(env)
