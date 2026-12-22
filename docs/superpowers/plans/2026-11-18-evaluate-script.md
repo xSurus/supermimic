@@ -1,5 +1,7 @@
 # Evaluation script: normalized return per clip
 
+> **Archival note:** Historical development log from November 2026 (written on the legacy `thesis` branch, now merged into `trust`). See `docs/READING_GUIDE.md` for current documentation.
+
 Goal: score a trained SuperMimic checkpoint the way the paper scores LAFAN1 (section 4: "Normalized return ... is the undiscounted sum of the per-step reward over the full episode, divided by the largest value this sum can take. A policy that terminates early therefore scores low."; Figure 4: "Each point on a curve is a saved checkpoint scored on all 40 clips").
 
 Branch: `thesis` in `supermimic_ws/supermimic`. The sibling `../mjlab_research` is read-only.

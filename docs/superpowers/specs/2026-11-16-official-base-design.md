@@ -1,4 +1,6 @@
-# Thesis codebase on the official SuperMimic code
+# Official-base codebase design
+
+> **Archival note:** Historical design log from November 2026 (originally written when this project was framed as a Master's thesis). Active independent-research development lives on the `trust` branch; see `docs/READING_GUIDE.md`.
 
 Approved by Alexander on 2026-11-16.
 

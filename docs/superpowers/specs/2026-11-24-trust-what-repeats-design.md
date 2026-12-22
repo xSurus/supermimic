@@ -1,5 +1,7 @@
 # Code changes after "Trust What Repeats"
 
+> **Archival note:** Historical design log from November 2026 (originally written when this project was framed as a Master's thesis). Active independent-research development continues on the `trust` branch; see `docs/READING_GUIDE.md`.
+
 Source: the Obsidian notes "Plan Adjustments - After Trust What Repeats" and "Paper Notes - Trust What Repeats (Capped WM Policy Gradients)", both 2026-11-24. This doc turns their "Changes to the code" section into work on the current code. Branch: `trust`, cut from `dmo` at `0d0f708`.
 
 ## Intent

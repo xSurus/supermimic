@@ -42,6 +42,18 @@ uv run src/supermimic/scripts/play.py \
   <TASK_ID> --wandb-path <RUN_PATH>
 ```
 
+## Independent Research Fork (`trust` branch)
+
+This fork extends upstream SuperMimic for independent research on first-order world-model policy gradients, gradient trust, and physical disturbances (pushes, command latency, payload mass, and torque-limit randomization):
+
+- [docs/READING_GUIDE.md](docs/READING_GUIDE.md): architecture walk, `trust` branch extensions, CLI conventions, and reading order.
+- [colab/run.ipynb](colab/run.ipynb): end-to-end Colab / cluster notebook for training, deterministic evaluation, gradient trust diagnostics, matched PPO baselines, and Monte Carlo stress sweeps.
+- Key scripts on `trust`:
+  - `src/supermimic/scripts/train.py`: supports DMO (`--runner.states-from sim`), per-rollout gradient capping (`--runner.policy.rollout-cap 10`), and opt-in disturbance / DR flags.
+  - `src/supermimic/scripts/evaluate.py`: deterministic clip scoring and structured disturbance stress sweeps (`--stress-sweep True`).
+  - `src/supermimic/scripts/grad_trust.py`: simulator gradient-trust diagnostics across norm bands, contact phases, and critic value terciles.
+  - `src/supermimic/tasks/ppo_matched_cfg.py`: matched model-free PPO tasks (`SuperMimic-Matched-PPO-G1`, `SuperMimic-Matched-PPO-DR-G1`).
+
 ## Acknowledgements
 
 SuperMimic contains code inspired by these projects:

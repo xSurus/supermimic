@@ -1,4 +1,6 @@
-# Official-base thesis workspace implementation plan
+# Official-base workspace implementation plan
+
+> **Archival note:** Historical development log from the initial November 2026 fork setup (originally written when this project was framed as a Master's thesis). The active independent-research codebase now lives on the `trust` branch; see `docs/READING_GUIDE.md` for current documentation.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -15,7 +17,7 @@
 - No edits under `src/` or `tests/` in either repo.
 - Nothing imported or copied from `SuperMimic-Reproduced`, including its `data/` npz files.
 - `mjlab` resolves from `../mjlab_research` (official `pyproject.toml`, unchanged).
-- Workspace root on the Mac: `/Users/alexanderschlieper/Documents/ETH/master/master thesis/supermimic_ws`.
+- Workspace root: `<path/to>/supermimic_ws` (sibling repos `supermimic` and `mjlab_research`).
 - The Mac has no CUDA. Steps that need a GPU are written into the notebook and verified by Alexander on Colab.
 - Prose in every added file follows `~/.claude/CLAUDE.md`: no em dashes, sentence-case headings, plain sentences.
 - Commit on `thesis`, never on `main`. End commit messages with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`.
@@ -115,7 +117,7 @@ def test_convert_writes_loader_fields(tmp_path):
 - Create: `docs/READING_GUIDE.md`
 
 **Interfaces:**
-- Consumes: the source tree as is; the four ideas in `/Users/alexanderschlieper/Documents/Obsidian Vault/Efforts/ETH/Masters/Master Thesis/Thesis Proposals - Four Ideas Ranked.md`.
+- Consumes: the source tree as is and the project's ranked research ideas note.
 
 - [ ] **Step 1:** Read every file under `src/supermimic/` and the mjlab_research tracking task (`src/mjlab/tasks/tracking/`). Trace one training iteration from `scripts/train.py` through `runners/supermimic_runner.py` into `learners/` and back.
 - [ ] **Step 2:** Write the guide with these sections: how to run (pointer to the notebook), one training iteration as a numbered walk with `file:function` references, a reading order with line counts, what the two representations (gencoord, maxcoord) are, what lives in mjlab_research and not here, a table per thesis idea (idea 3, 4, 1, and the surviving part of 2) naming the files and functions each would change and what is missing (pushes, latency, mass randomization, state cloning, PPO baseline status), and differences from the reproduction that affect earlier notes. Every claim about the code cites a file and symbol that exists. Target 150 to 250 lines.
